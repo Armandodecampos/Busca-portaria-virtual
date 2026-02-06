@@ -1,10 +1,11 @@
 import sys
 import sqlite3
 import os
+import re
 from PyQt6.QtCore import Qt, QUrl, QTimer, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-    QLineEdit, QPushButton, QLabel, QTextEdit, QProgressBar, QMessageBox
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLineEdit, QPushButton, QLabel, QTextEdit, QTextBrowser, QProgressBar, QMessageBox
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
@@ -30,13 +31,13 @@ class DatabaseHandler:
     def salvar_dados(self, dados, pagina):
         # Limpa dados da página atual para evitar duplicatas ao atualizar
         self.cursor.execute("DELETE FROM visitas WHERE pagina = ?", (pagina,))
-        
+
         count = 0
         for item in dados:
             try:
                 hash_unico = f"{pagina}_{item['texto']}"
                 self.cursor.execute('''
-                    INSERT INTO visitas (texto, url, pagina, hash_unico) 
+                    INSERT INTO visitas (texto, url, pagina, hash_unico)
                     VALUES (?, ?, ?, ?)
                 ''', (item['texto'], item['url'], pagina, hash_unico))
                 count += 1
@@ -46,8 +47,16 @@ class DatabaseHandler:
         return count
 
     def buscar(self, termo):
-        # Busca parcial e ordena do mais recente (maior ID) para o antigo
-        self.cursor.execute("SELECT texto, url, pagina FROM visitas WHERE texto LIKE ? ORDER BY id DESC LIMIT 100", (f"%{termo}%",))
+        palavras = termo.split()
+        if not palavras:
+            return []
+
+        # Cria condições para cada palavra (AND texto LIKE %palavra%)
+        condicoes = " AND ".join(["texto LIKE ?" for _ in palavras])
+        parametros = [f"%{p}%" for p in palavras]
+
+        query = f"SELECT texto, url, pagina FROM visitas WHERE {condicoes} ORDER BY id DESC LIMIT 100"
+        self.cursor.execute(query, parametros)
         return self.cursor.fetchall()
 
     def get_ultima_pagina(self):
@@ -61,22 +70,22 @@ class SmartPortariaSystem(QMainWindow):
         super().__init__()
         self.setWindowTitle("Portaria Global - Monitoramento Agressivo")
         self.resize(550, 750)
-        
+
         self.db = DatabaseHandler()
-        
-        self.modo_operacao = "PARADO" 
+
+        self.modo_operacao = "PARADO"
         self.pagina_atual = 1
         self.tentativas_vazias = 0 # Contador para insistir no fim da lista
-        
+
         # --- NAVEGADOR INVISÍVEL ---
         self.browser = QWebEngineView()
-        self.browser.setVisible(False) 
+        self.browser.setVisible(False)
         self.browser.loadFinished.connect(self.processar_carga_pagina)
-        
+
         # Timer Rápido (10 segundos)
         self.timer_auto = QTimer()
         self.timer_auto.timeout.connect(self.iniciar_ciclo_monitoramento)
-        self.timer_auto.start(10000) 
+        self.timer_auto.start(10000)
 
         self.setup_ui()
 
@@ -87,15 +96,15 @@ class SmartPortariaSystem(QMainWindow):
 
         # Cabeçalho
         lat.addWidget(QLabel("<h2>🔍 BUSCA DE VISITANTES</h2>"))
-        
+
         # Campo de Busca
         self.input_busca = QLineEdit()
         self.input_busca.setPlaceholderText("Digite nome, placa, RG ou Unidade...")
         self.input_busca.setStyleSheet("""
             QLineEdit {
-                padding: 12px; 
-                font-size: 15px; 
-                border: 2px solid #10b981; 
+                padding: 12px;
+                font-size: 15px;
+                border: 2px solid #10b981;
                 border-radius: 6px;
                 background-color: #f0fdf4;
             }
@@ -111,14 +120,15 @@ class SmartPortariaSystem(QMainWindow):
         lat.addWidget(self.lbl_info)
 
         # Área de Resultados
-        self.txt_res = QTextEdit()
+        self.txt_res = QTextBrowser()
+        self.txt_res.setOpenExternalLinks(True)
         self.txt_res.setReadOnly(True)
         self.txt_res.setStyleSheet("""
-            QTextEdit {
-                background: #f8fafc; 
-                color: #334155; 
-                font-family: 'Segoe UI', sans-serif; 
-                font-size: 13px; 
+            QTextBrowser {
+                background: #f8fafc;
+                color: #334155;
+                font-family: 'Segoe UI', sans-serif;
+                font-size: 13px;
                 border: 1px solid #cbd5e1;
                 border-radius: 4px;
             }
@@ -128,7 +138,7 @@ class SmartPortariaSystem(QMainWindow):
         # Controles
         lat.addWidget(QLabel("<hr>"))
         btn_layout = QHBoxLayout()
-        
+
         self.btn_full = QPushButton("Recarregar Tudo (Reset)")
         self.btn_full.clicked.connect(self.iniciar_indexacao_total)
         self.btn_full.setStyleSheet("background: #ef4444; color: white; padding: 8px; border-radius: 4px;")
@@ -138,13 +148,13 @@ class SmartPortariaSystem(QMainWindow):
         self.btn_check.clicked.connect(self.iniciar_ciclo_monitoramento)
         self.btn_check.setStyleSheet("background: #3b82f6; color: white; padding: 8px; border-radius: 4px;")
         btn_layout.addWidget(self.btn_check)
-        
+
         lat.addLayout(btn_layout)
 
         self.lbl_status = QLabel("Status: Pronto.")
         self.lbl_status.setStyleSheet("font-weight: bold; color: #4f46e5;")
         lat.addWidget(self.lbl_status)
-        
+
         self.progresso = QProgressBar()
         self.progresso.setTextVisible(False)
         self.progresso.setStyleSheet("QProgressBar::chunk { background-color: #10b981; }")
@@ -159,19 +169,26 @@ class SmartPortariaSystem(QMainWindow):
 
         resultados = self.db.buscar(termo)
         self.lbl_info.setText(f"Encontrados: {len(resultados)} registros para '{termo}'.")
-        
+
+        palavras = termo.split()
+
         html = ""
         if not resultados:
             html = "<p style='color:red'>Nenhum registro encontrado.</p>"
-        
+
+        # Regex para destacar todas as palavras (ordenadas por tamanho para não quebrar tags)
+        palavras_ordenadas = sorted(palavras, key=len, reverse=True)
+        pattern = re.compile(f"({'|'.join(re.escape(p) for p in palavras_ordenadas)})", re.IGNORECASE)
+
         for texto, url, pag in resultados:
-            # Highlight
-            texto_formatado = texto.replace(termo, f"<span style='background-color: #fde047; font-weight:bold'>{termo}</span>")
+            # Destaque multi-palavras
+            texto_formatado = pattern.sub(r"<span style='background-color: #fde047; font-weight:bold'>\1</span>", texto)
+
             html += f"""
-            <div style='margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding: 8px; background: white;'>
+            <div style='margin-bottom: 10px; border-bottom: 1px solid #e2e8f0; padding: 10px; background: white; border-radius: 4px;'>
                 <span style='color: #64748b; font-size: 10px;'>PÁGINA {pag}</span><br>
-                {texto_formatado}<br>
-                <a href='{url}' style='color: #2563eb; text-decoration: none; font-weight: bold;'>🔗 ABRIR DETALHES</a>
+                <div style='margin-bottom: 8px; color: #334155;'>{texto_formatado}</div>
+                <a href='{url}' target='_blank' style='background-color: #2563eb; color: white; padding: 5px 12px; text-decoration: none; border-radius: 4px; font-weight: bold; font-size: 12px;'>Ver</a>
             </div>
             """
         self.txt_res.setHtml(html)
@@ -188,16 +205,10 @@ class SmartPortariaSystem(QMainWindow):
     def iniciar_ciclo_monitoramento(self):
         if self.modo_operacao != "PARADO": return
 
-        # Estratégia: Começa da última página conhecida
-        ultima = self.db.get_ultima_pagina()
-        if ultima == 0: 
-            self.lbl_status.setText("⚠️ Banco vazio. Clique em 'Recarregar Tudo'.")
-            return
-
         self.modo_operacao = "MONITORAMENTO"
-        self.pagina_atual = ultima 
+        self.pagina_atual = 1 # Sempre começa pela página 1 conforme solicitado
         self.tentativas_vazias = 0
-        self.lbl_status.setText(f"📡 Monitorando novidades (Início: Pág {self.pagina_atual})...")
+        self.lbl_status.setText(f"📡 Monitorando novidades (Início: Pág 1)...")
         self.progresso.setRange(0, 0) # Modo "ocupado"
         self.carregar_pagina()
 
@@ -207,7 +218,7 @@ class SmartPortariaSystem(QMainWindow):
 
     def processar_carga_pagina(self, ok):
         if not ok or self.modo_operacao == "PARADO": return
-        
+
         # JS Ajustado: Pega QUALQUER linha que tenha texto, para não perder itens solitários
         script = """
         (function() {
@@ -234,10 +245,10 @@ class SmartPortariaSystem(QMainWindow):
 
         # Salva o que encontrou
         novos = self.db.salvar_dados(dados, self.pagina_atual)
-        
+
         # Feedback
         self.lbl_status.setText(f"Pág {self.pagina_atual}: {len(dados)} itens lidos ({novos} novos).")
-        
+
         # Lógica de Decisão: CONTINUAR OU PARAR?
         deve_continuar = False
 
@@ -258,11 +269,11 @@ class SmartPortariaSystem(QMainWindow):
                 deve_continuar = True
                 self.tentativas_vazias = 0
             else:
-                # Se a página veio vazia, incrementamos erro. 
+                # Se a página veio vazia, incrementamos erro.
                 # Se for a primeira vez vazia, tentamos mais uma vez (pode ser delay do site)
                 self.tentativas_vazias += 1
                 if self.tentativas_vazias < 2:
-                    # Tenta a mesma página ou próxima? 
+                    # Tenta a mesma página ou próxima?
                     # Se vazia, paramos.
                     deve_continuar = False
 
@@ -278,7 +289,7 @@ class SmartPortariaSystem(QMainWindow):
         self.lbl_status.setText(f"✅ Varredura concluída. Última pág: {self.pagina_atual}")
         self.progresso.setRange(0, 100)
         self.progresso.setValue(100)
-        
+
         # Atualiza a busca se o usuário já digitou algo
         if self.input_busca.text():
             self.realizar_busca_local()
